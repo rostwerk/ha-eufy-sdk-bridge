@@ -1,3 +1,6 @@
+// A HomeBase 2 and a standalone Wall Light Cam S100 answer no whole-table read, so their list is the last
+// PAGED_DAYS days, each read by day.
+//
 // The recordings a HomeBase 3 keeps for each camera. The station lists them in its own
 // `history_record_info` table, which its direct read answers with the current day's rows only;
 // `downloadRecording` fetches one by name over the station's P2P session without waking the camera, and
@@ -14,6 +17,13 @@ import path from "node:path";
 import { muxMp4 } from "./clip.mjs";
 
 const STAMP = /^\d{14}$/;
+/** A recording's name on a HomeBase 2: a video doorbell's carries its codec. */
+const NAME = /^(?:h26[45]_)?\d{14}$/;
+const stampOf = (name) => name.slice(-14);
+/** Stations whose lists are only read by day. */
+const byDayOnly = (stationSn) => /^(T8010|T84A1)/.test(String(stationSn));
+/** How many days back such a station's list reaches without `?day=`. */
+export const PAGED_DAYS = 14;
 
 /**
  * A HomeBase 3 `storage_path`: `/zx/<volume>/CameraNN/<yyyyMM>/<name>/<name>.zxvideo`. The volume is
@@ -80,16 +90,17 @@ export function stampTime(stamp, zone) {
 export function recordingOf(row) {
   const r = row?.payload ?? row;
   const name = r?.storage_path ? path.posix.parse(r.storage_path).name : undefined;
-  if (!r?.device_sn || !STAMP.test(name ?? "") || !(r.frame_num > 0)) return undefined;
+  if (!r?.device_sn || !NAME.test(name ?? "") || !(r.frame_num > 0)) return undefined;
   const cipher = Number(r.cipher_id) || 0;
   return {
     deviceSn: r.device_sn,
     name,
     cipherId: cipher > 0xffffff ? cipher & 0xff : cipher,
-    start: stampTime(name, r.time_zone) ?? stationTime(r.start_time, r.time_zone),
+    start: stampTime(stampOf(name), r.time_zone) ?? stationTime(r.start_time, r.time_zone),
     end: stationTime(r.end_time, r.time_zone),
     frames: r.frame_num,
     trigger: r.trigger_type,
+    ...(r.account && { account: r.account }),
     storagePath: onDrive(r.storage_path) ? r.storage_path : undefined,
   };
 }
@@ -102,7 +113,7 @@ function byCameraOf(recs) {
     if (!list.some((r) => r.name === rec.name)) list.push(rec);
     byCamera.set(rec.deviceSn, list);
   }
-  for (const list of byCamera.values()) list.sort((a, b) => b.name.localeCompare(a.name));
+  for (const list of byCamera.values()) list.sort((a, b) => stampOf(b.name).localeCompare(stampOf(a.name)));
   return byCamera;
 }
 
@@ -232,7 +243,28 @@ export function createRecordings(ctx) {
     const read = () => eufy.readStationHistory(stationSn, stamp, { signal: AbortSignal.timeout(DAY_READ_MS) });
     const rows = await (ctx.withDbLock ? ctx.withDbLock(read) : read());
     // the station's range can take in a row of the neighbouring day
-    return byCameraOf(rows.map(recordingOf).filter((rec) => rec?.name.startsWith(stamp)));
+    return byCameraOf(rows.map(recordingOf).filter((rec) => rec && stampOf(rec.name).startsWith(stamp)));
+  }
+
+  /**
+   * Camera `sn`'s recordings of the last PAGED_DAYS days, newest first. The range starts a day ahead of the
+   * UTC date, which a station east of UTC is already on. Days before yesterday (UTC) are kept like any
+   * earlier day.
+   */
+  async function recentRecordings(sn, stationSn) {
+    const at = (back) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10);
+    const recs = [];
+    for (let back = -1; back < PAGED_DAYS; back++)
+      recs.push(...((await dayRecordings(stationSn, at(back), back > 1)).get(sn) ?? []));
+    return recs;
+  }
+
+  /** The account the row of `name` states for its cipher, which a HomeBase 2 recording is opened with. */
+  async function accountOf(sn, stationSn, name) {
+    const s = stampOf(name);
+    const day = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    const list = (await dayRecordings(stationSn, day, true)).get(sn) ?? [];
+    return list.find((rec) => rec.name === name)?.account;
   }
 
   /**
@@ -277,9 +309,10 @@ export function createRecordings(ctx) {
    * that it holds nothing at the first, so no frame of an unanswered transfer can reach the second. A guess
    * the SDK refuses for the camera's channel (the camera moved) drops the camera's folder.
    */
-  async function downloadAt(cam, snap, sn, name, cipherId) {
+  async function downloadAt(cam, snap, sn, name, cipherId, account) {
     const { storagePath, guessed } = placeIn(snap, sn, name);
-    const internal = () => cam.downloadRecording({ recording: name, cipherId });
+    const internal = () =>
+      cam.downloadRecording({ recording: name, cipherId, ...(account && { cipherUserId: account }) });
     const atDrive = () => cam.downloadRecording({ recording: name, cipherId, storagePath });
     if (!storagePath) return internal();
     if (!guessed) return atDrive();
@@ -325,6 +358,13 @@ export function createRecordings(ctx) {
     const stationSn = await stationOf(sn, found.device);
     if (!stationSn) return { status: 404, error: "no station for this device" };
     try {
+      if (byDayOnly(stationSn)) {
+        const list =
+          day === undefined
+            ? await recentRecordings(sn, stationSn)
+            : ((await dayRecordings(stationSn, day, false)).get(sn) ?? []);
+        return { recordings: list.map(listed) };
+      }
       const today = () => todayIn(snapshots.get(stationSn)?.zone);
       if (day === undefined || !(day < today())) {
         const list = (await stationRecordings(stationSn)).get(sn) ?? [];
@@ -350,18 +390,22 @@ export function createRecordings(ctx) {
 
   /** One recording of `sn` as `{ mp4 }`, or `{ status, error, reason? }`. */
   async function recordingMp4(sn, name, { cipherId = 0 } = {}) {
-    if (!STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
+    if (!NAME.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
     const found = await cameraOf(sn);
     if (!found.cam) return found;
     let snap;
+    let stationSn;
     try {
-      const stationSn = await stationOf(sn, found.device);
+      stationSn = await stationOf(sn, found.device);
       if (stationSn) snap = await snapshotFor(stationSn);
     } catch (e) {
       log(`/recording ${sn} ${name}: finding its station failed: ${e?.message ?? e}`);
     }
     try {
-      const clip = await downloadAt(found.cam, snap, sn, name, cipherId);
+      const byDay = byDayOnly(stationSn);
+      if (!byDay && !STAMP.test(name)) return { status: 400, error: "a recording name is its yyyyMMddHHmmss stamp" };
+      const account = byDay ? await accountOf(sn, stationSn, name) : undefined;
+      const clip = await downloadAt(found.cam, snap, sn, name, cipherId, account);
       const file = path.join(ctx.eventImageDir, `recording-${sn}-${name}-${randomUUID()}.mp4`); // one per request
       const mp4 = await muxToBuffer(clip, file);
       log(
