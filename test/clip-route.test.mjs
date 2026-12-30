@@ -94,6 +94,14 @@ test("clip: a doorbell's push names its recording in file_path, kept with its co
   assert.deepEqual(calls.download, [{ recording: "h264_20261026220441", cipherId: 45 }]);
 });
 
+test("clip: a wall light cam's full path in file_path is cut to the recording's stamp", async () => {
+  const { handler, ctx, calls } = setup();
+  ctx.noteRecording({ deviceSn: "CAM1", cipher: 0, payload: { file_path: "/user_data/Camera00/20261026220441.dat" } });
+  const out = await get(handler);
+  assert.equal(out.code, 200);
+  assert.deepEqual(calls.download, [{ recording: "20261026220441", cipherId: 0 }]);
+});
+
 test("clip: a push carrying both names uses `p`", async () => {
   const { handler, ctx, calls } = setup();
   ctx.noteRecording({ ...PUSH, payload: { p: "20260101120000", file_path: "h264_20260101120000" } });

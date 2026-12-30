@@ -65,7 +65,9 @@ export function createClips(ctx) {
    * (`h264_yyyyMMddHHmmss`), which is the name the station stores it under, so it is kept as-is.
    */
   function noteRecording(ev) {
-    const recording = ev?.payload?.p ?? ev?.payload?.file_path;
+    let recording = ev?.payload?.p ?? ev?.payload?.file_path;
+    // A wall light cam names the full path (`/user_data/CameraNN/<stamp>.dat`); the download takes the stamp.
+    if (typeof recording === "string") recording = /^\/user_data\/.*\/(\d{14})\.dat$/.exec(recording)?.[1] ?? recording;
     if (!ev?.deviceSn || typeof recording !== "string" || ev.cipher === undefined) return;
     if (latest.get(ev.deviceSn)?.recording === recording) return; // a repeat of the same push
     latest.set(ev.deviceSn, { recording, cipherId: ev.cipher, at: Date.now() });
